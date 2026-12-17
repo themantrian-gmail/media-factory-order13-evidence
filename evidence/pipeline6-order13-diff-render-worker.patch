@@ -1,1 +1,96 @@
-PLACEHOLDER
+--- a/render-agent/render_worker.py
++++ b/render-agent/render_worker.py
+@@ -282,13 +282,70 @@
+     return None
+ 
+ 
++def _svg_text_content(svg_text: str) -> str:
++    """Extract the human-readable text content from an SVG string."""
++    import re as _re
++    # Drop tags, keep text between > and <.
++    text = _re.sub(r"<[^>]+>", " ", str(svg_text or ""))
++    # Collapse whitespace.
++    return " ".join(text.split())
++
++
++def _font_has_glyph(char: str, font_path: Path) -> bool:
++    """Best-effort glyph presence check for a single character.
++
++    Uses fontTools when available (authoritative). Falls back to Pillow's
++    FreeType bbox, which reports an empty box for most missing glyphs.
++    """
++    try:
++        from fontTools.ttLib import TTFont
++        font = TTFont(str(font_path))
++        cmap = font.getBestCmap() or {}
++        if ord(char) in cmap:
++            return True
++        # Some fonts expose glyphs only via composite tables; treat unknown as missing.
++        return False
++    except Exception:
++        pass
++    try:
++        from PIL import ImageFont
++        font = ImageFont.truetype(str(font_path), 32)
++        bbox = font.getbbox(char)
++        if not bbox:
++            return False
++        # A zero-width box usually means a missing glyph.
++        return (bbox[2] - bbox[0]) > 0
++    except Exception:
++        return True
++
++
++def check_glyph_coverage(text: str, font_path: Path) -> Tuple[bool, List[str]]:
++    """Return (ok, missing_chars) for the given text against the font."""
++    missing: List[str] = []
++    for char in set(str(text or "")):
++        if char.isspace():
++            continue
++        if not _font_has_glyph(char, font_path):
++            if char not in missing:
++                missing.append(char)
++    return (len(missing) == 0, missing)
++
++
+ def svg_to_png(svg_text: str, out: Path, size: Tuple[int, int]) -> bool:
+     """Rasterise an SVG string to a PNG via node+sharp. Returns True on success.
+ 
+     Preserves the existing Pillow path: callers must treat False as "not
+     available" and fall back to their current drawing code. Nothing here is
+     fabricated; a failure leaves `out` absent and is reported by the caller.
++
++    Glyph pre-check: every character in the SVG text must exist in the bundled
++    NotoSans font. A missing glyph would otherwise render as a tofu box and
++    still pass the frame audit. Fail fast instead.
+     """
++    text = _svg_text_content(svg_text)
++    ok, missing = check_glyph_coverage(text, FONT_DIR / "NotoSans-Bold.ttf")
++    if not ok:
++        return False
+     node = _node_binary()
+     script = _rasterizer_script()
+     if not node or not script:
+@@ -1712,6 +1769,22 @@
+           f"{distinct_motions} camera moves · {len({shot for shot in shots if shot})} shot sizes"
+           f" · {repeats} repeated move(s) · {duplicate_assets} repeated asset(s)")
+ 
++    # Glyph coverage: every character used in narration must exist in the
++    # bundled NotoSans font, otherwise the render would show tofu boxes.
++    all_text = " ".join(str(scene.get("narration") or "") for scene in scenes)
++    # Also include slide headline/kicker/body text when available.
++    for scene in scenes:
++        slide = scene.get("slide") or {}
++        for field in ("headline", "kicker", "title"):
++            all_text += " " + str(slide.get(field) or "")
++        for line in (slide.get("body") or []):
++            all_text += " " + str(line)
++    glyph_ok, glyph_missing = check_glyph_coverage(all_text, FONT_DIR / "NotoSans-Bold.ttf")
++    check("glyphs", "Font glyph coverage (no tofu boxes)",
++          glyph_ok,
++          "all characters present in NotoSans-Bold.ttf"
++          if glyph_ok else f"missing glyphs: {glyph_missing[:10]}")
++
+     passed_checks = sum(1 for item in checks if item["status"] == "pass")
+     technical = {
+         "passed": passed_checks == len(checks),

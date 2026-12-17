@@ -1,1 +1,39 @@
-PLACEHOLDER
+--- a/lib/routes-presentation.js
++++ b/lib/routes-presentation.js
+@@ -15,6 +15,7 @@
+ import { planCarousel } from './carousel.js';
+ import { extractDocument } from './document-extraction.js';
+ import { runAllInspectors, runComposition } from './presentation-integration.js';
++import { validateStoryboard } from './quality/script-sanitizer.js';
+ 
+ const PROJECT_PATH = /^\/api\/presentation\/projects\/([0-9a-f-]{36})(\/[a-z-]+)?$/;
+ 
+@@ -468,13 +469,26 @@
+     const body = await readJson(request) || {};
+     if (!project.storyboard) return bad('Generate a storyboard first.');
+     const deck = { ...project.storyboard };
+-    if (Array.isArray(body.slides)) deck.slides = body.slides;
++    let sanitizerWarnings = [];
++    if (Array.isArray(body.slides)) {
++      const check = validateStoryboard({ slides: body.slides });
++      const critical = (check.findings || []).filter((f) => f.severity === 'critical');
++      if (critical.length) {
++        return json({ ok: false, error: 'Storyboard narration contains internal production markers.',
++          findings: critical }, 400);
++      }
++      const major = (check.findings || []).filter((f) => f.severity !== 'critical');
++      if (major.length) sanitizerWarnings = major;
++      deck.slides = body.slides;
++    }
+     if (body.theme) deck.theme = cleanName(body.theme, deck.theme, 40);
+     const revision = (project.storyboard?.revision || 0) + 1;
+     deck.revision = revision;
+     deck.previewRevision = revision;
+     await saveProject(env, owner, projectId, { storyboard: JSON.stringify(deck), status: 'storyboard', error: '' });
+-    return json({ ok: true, storyboard: deck, project: await loadProject(env, owner, projectId) });
++    const response = { ok: true, storyboard: deck, project: await loadProject(env, owner, projectId) };
++    if (sanitizerWarnings.length) response.warnings = sanitizerWarnings;
++    return json(response);
+   }
+ 
+   if (action === '/design' && request.method === 'POST') {
